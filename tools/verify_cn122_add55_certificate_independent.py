@@ -5,8 +5,8 @@ This program imports no synthesis code.  Working only from the paper's
 model, the frozen ``certificate.json``, and the pinned public source tensor,
 it performs the following independent checks over the integers:
 
-  1. Read the certificate and the pinned source JSON referenced by it, and
-     confirm the source bytes match the certificate's declared SHA-256.
+  1. Validate the certificate schema and metadata, read the pinned source JSON
+     referenced by it, and confirm the source bytes match the declared SHA-256.
   2. Independently decode the source ternary tensor: expand its left, right,
      and output straight-line forms into the three coefficient arrays
      (alpha_U : 23x9, beta_V : 23x9, gamma_task : 9x23), applying the
@@ -14,10 +14,11 @@ it performs the following independent checks over the integers:
   3. Confirm every decoded coefficient is ternary and that the decoded
      arrays match, entry for entry, both the certificate's ``factor_coefficients``
      and their declared SHA-256 factor hashes.
-  4. Replay the three task linear circuits (U input, V input, W output) from
-     the certificate's straight-line programs and confirm each reproduces the
-     corresponding coefficient array exactly.
-  5. Confirm the 13 + 14 + 28 = 55 gate-count anatomy.
+  4. Replay all five stored circuits, including the raw output and
+     pre-transposition W circuits; confirm their transpose and output-
+     permutation relationships exactly.
+  5. Independently recover the source costs 14 + 15 + 29 = 58 and confirm the
+     task's 13 + 14 + 28 = 55 gate-count anatomy.
   6. Check all 3^6 = 729 Brent identities over Z, counting the 27 unit and
      702 zero identities.
 
@@ -38,6 +39,24 @@ import sys
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
 DEFAULT_CERT = ROOT / "search_runs" / "cn122_add55" / "certificate.json"
+RAW_TO_TASK = [0, 3, 6, 1, 4, 7, 2, 5, 8]
+TOP_LEVEL_KEYS = {
+    "Brent_failure_count",
+    "all_729_Brent_identities",
+    "circuits",
+    "coefficient_domain",
+    "dimensions",
+    "factor_coefficients",
+    "factor_hashes",
+    "format",
+    "gate_model",
+    "lower_bound_searches_for_factor_maps",
+    "new_gate_counts",
+    "rank",
+    "source",
+    "total_additions",
+    "transposition",
+}
 
 
 class VerificationError(Exception):
@@ -47,22 +66,69 @@ class VerificationError(Exception):
 Matrix = list[list[int]]
 
 
+def is_exact_int(value: object) -> bool:
+    """Return whether value is a JSON integer rather than a Boolean."""
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def require_exact_keys(value: object, keys: set[str], context: str) -> dict:
+    """Require a JSON object to have exactly the expected keys."""
+    if not isinstance(value, dict):
+        raise VerificationError(
+            f"{context}: expected object, got {type(value).__name__}"
+        )
+    actual = set(value)
+    if actual != keys:
+        raise VerificationError(
+            f"{context}: keys {sorted(actual)} != expected {sorted(keys)}"
+        )
+    return value
+
+
+def validate_integer_matrix(
+    matrix: object, rows: int, columns: int, context: str
+) -> Matrix:
+    """Validate the exact rectangular shape and integer entries of a matrix."""
+    if not isinstance(matrix, list) or len(matrix) != rows:
+        actual = len(matrix) if isinstance(matrix, list) else type(matrix).__name__
+        raise VerificationError(
+            f"{context}: row count/type {actual!r}, expected {rows} rows"
+        )
+    for row_index, row in enumerate(matrix):
+        if not isinstance(row, list) or len(row) != columns:
+            actual = len(row) if isinstance(row, list) else type(row).__name__
+            raise VerificationError(
+                f"{context}: row {row_index} length/type {actual!r}, "
+                f"expected {columns}"
+            )
+        for column_index, coefficient in enumerate(row):
+            if not is_exact_int(coefficient):
+                raise VerificationError(
+                    f"{context}: entry ({row_index},{column_index}) "
+                    f"is not an exact integer: {coefficient!r}"
+                )
+    return matrix
+
+
 def linear_combination(
     form: list[dict], wires: list[list[int]], dimension: int, context: str
 ) -> list[int]:
     """Expand one sparse linear form over already-available wires."""
-    if not form:
+    if not isinstance(form, list) or not form:
         raise VerificationError(f"{context}: empty linear form")
     accumulator = [0] * dimension
-    for term in form:
+    for term_index, raw_term in enumerate(form):
+        term = require_exact_keys(
+            raw_term, {"index", "value"}, f"{context}: term {term_index}"
+        )
         index = term.get("index")
         value = term.get("value")
-        if not isinstance(index, int) or not (0 <= index < len(wires)):
+        if not is_exact_int(index) or not (0 <= index < len(wires)):
             raise VerificationError(
                 f"{context}: term references out-of-range wire {index!r} "
                 f"(only {len(wires)} wires available)"
             )
-        if not isinstance(value, int):
+        if not is_exact_int(value):
             raise VerificationError(
                 f"{context}: term has non-integer coefficient {value!r}"
             )
@@ -74,20 +140,29 @@ def linear_combination(
 
 def decode_source_map(
     dimension: int, fresh_forms: list[list[dict]], output_forms: list[list[dict]]
-) -> Matrix:
-    """Replay a source SLP: inputs, then fresh temporaries, then outputs."""
+) -> tuple[Matrix, int]:
+    """Replay a source SLP and count additions in all stored expressions."""
+    if not isinstance(fresh_forms, list) or not isinstance(output_forms, list):
+        raise VerificationError("source map forms must be lists")
     wires = [[int(i == j) for i in range(dimension)] for j in range(dimension)]
+    addition_count = 0
     for position, form in enumerate(fresh_forms):
+        addition_count += len(form) - 1 if isinstance(form, list) else 0
         wires.append(
             linear_combination(form, wires, dimension, f"fresh form {position}")
         )
-    return [
-        linear_combination(form, wires, dimension, f"output form {position}")
-        for position, form in enumerate(output_forms)
-    ]
+    outputs = []
+    for position, form in enumerate(output_forms):
+        addition_count += len(form) - 1 if isinstance(form, list) else 0
+        outputs.append(
+            linear_combination(form, wires, dimension, f"output form {position}")
+        )
+    return outputs, addition_count
 
 
-def decode_source_tensor(source: dict) -> dict[str, Matrix]:
+def decode_source_tensor(
+    source: dict,
+) -> tuple[dict[str, Matrix], Matrix, tuple[int, int, int]]:
     """Decode the pinned ternary tensor into the three coefficient arrays."""
     if source.get("n") != [3, 3, 3]:
         raise VerificationError(
@@ -97,12 +172,12 @@ def decode_source_tensor(source: dict) -> dict[str, Matrix]:
         raise VerificationError(
             f"source rank is {source.get('m')!r}, expected 23"
         )
-    if source.get("z2"):
-        raise VerificationError("source is characteristic-two only (z2 set)")
+    if source.get("z2") is not False:
+        raise VerificationError("source must explicitly set z2 to false")
 
-    alpha_u = decode_source_map(9, source["u_fresh"], source["u"])
-    beta_v = decode_source_map(9, source["v_fresh"], source["v"])
-    w_raw = decode_source_map(23, source["w_fresh"], source["w"])
+    alpha_u, u_cost = decode_source_map(9, source["u_fresh"], source["u"])
+    beta_v, v_cost = decode_source_map(9, source["v_fresh"], source["v"])
+    w_raw, w_cost = decode_source_map(23, source["w_fresh"], source["w"])
 
     if len(alpha_u) != 23:
         raise VerificationError(
@@ -133,17 +208,21 @@ def decode_source_tensor(source: dict) -> dict[str, Matrix]:
     ):
         for row_index, row in enumerate(matrix):
             for column_index, coefficient in enumerate(row):
-                if coefficient not in (-1, 0, 1):
+                if not is_exact_int(coefficient) or coefficient not in (-1, 0, 1):
                     raise VerificationError(
                         f"{name}: non-ternary coefficient {coefficient} at "
                         f"({row_index},{column_index})"
                     )
 
-    return {
-        "alpha_U_23x9": alpha_u,
-        "beta_V_23x9": beta_v,
-        "gamma_task_9x23": gamma_task,
-    }
+    return (
+        {
+            "alpha_U_23x9": alpha_u,
+            "beta_V_23x9": beta_v,
+            "gamma_task_9x23": gamma_task,
+        },
+        w_raw,
+        (u_cost, v_cost, w_cost),
+    )
 
 
 def assert_arrays_equal(got: Matrix, want: Matrix, label: str) -> None:
@@ -168,18 +247,36 @@ def assert_arrays_equal(got: Matrix, want: Matrix, label: str) -> None:
                 )
 
 
-def replay_circuit(circuit: dict, name: str) -> Matrix:
+def replay_circuit(
+    circuit: dict,
+    name: str,
+    expected_inputs: int,
+    expected_outputs: int,
+    expected_gates: int,
+) -> Matrix:
     """Replay a signed add/subtract SLP into its integer output rows."""
+    circuit = require_exact_keys(
+        circuit, {"gate_count", "gates", "input_count", "outputs"}, name
+    )
     dimension = circuit.get("input_count")
-    if not isinstance(dimension, int) or dimension < 1:
-        raise VerificationError(f"{name}: invalid input_count {dimension!r}")
+    if not is_exact_int(dimension) or dimension != expected_inputs:
+        raise VerificationError(
+            f"{name}: input_count {dimension!r}, expected {expected_inputs}"
+        )
 
     wires = [[int(i == j) for i in range(dimension)] for j in range(dimension)]
-    gates = circuit.get("gates", [])
-    for gate_index, gate in enumerate(gates):
+    gates = circuit.get("gates")
+    if not isinstance(gates, list):
+        raise VerificationError(f"{name}: gates must be a list")
+    for gate_index, raw_gate in enumerate(gates):
+        gate = require_exact_keys(
+            raw_gate,
+            {"left", "left_sign", "right", "right_sign", "slot"},
+            f"{name}: gate {gate_index}",
+        )
         expected_slot = len(wires)
         slot = gate.get("slot")
-        if slot != expected_slot:
+        if not is_exact_int(slot) or slot != expected_slot:
             raise VerificationError(
                 f"{name}: gate {gate_index} declares slot {slot!r} but the "
                 f"next wire is {expected_slot}"
@@ -188,15 +285,20 @@ def replay_circuit(circuit: dict, name: str) -> Matrix:
         right = gate.get("right")
         left_sign = gate.get("left_sign")
         right_sign = gate.get("right_sign")
-        if not isinstance(left, int) or not (0 <= left < len(wires)):
+        if not is_exact_int(left) or not (0 <= left < len(wires)):
             raise VerificationError(
                 f"{name}: gate {gate_index} left operand {left!r} out of range"
             )
-        if not isinstance(right, int) or not (0 <= right < len(wires)):
+        if not is_exact_int(right) or not (0 <= right < len(wires)):
             raise VerificationError(
                 f"{name}: gate {gate_index} right operand {right!r} out of range"
             )
-        if left_sign not in (-1, 1) or right_sign not in (-1, 1):
+        if (
+            not is_exact_int(left_sign)
+            or not is_exact_int(right_sign)
+            or left_sign not in (-1, 1)
+            or right_sign not in (-1, 1)
+        ):
             raise VerificationError(
                 f"{name}: gate {gate_index} has a non-unit sign "
                 f"(left {left_sign!r}, right {right_sign!r})"
@@ -212,20 +314,38 @@ def replay_circuit(circuit: dict, name: str) -> Matrix:
         )
 
     declared = circuit.get("gate_count")
-    if declared != len(gates):
+    if (
+        not is_exact_int(declared)
+        or declared != len(gates)
+        or declared != expected_gates
+    ):
         raise VerificationError(
-            f"{name}: declared gate_count {declared!r} != {len(gates)} gates"
+            f"{name}: gate count declared/list/expected "
+            f"{declared!r}/{len(gates)}/{expected_gates}"
         )
 
+    raw_outputs = circuit.get("outputs")
+    if not isinstance(raw_outputs, list) or len(raw_outputs) != expected_outputs:
+        actual = (
+            len(raw_outputs)
+            if isinstance(raw_outputs, list)
+            else type(raw_outputs).__name__
+        )
+        raise VerificationError(
+            f"{name}: output count/type {actual!r}, expected {expected_outputs}"
+        )
     outputs: Matrix = []
-    for output_index, output in enumerate(circuit.get("outputs", [])):
+    for output_index, raw_output in enumerate(raw_outputs):
+        output = require_exact_keys(
+            raw_output, {"sign", "slot"}, f"{name}: output {output_index}"
+        )
         slot = output.get("slot")
         sign = output.get("sign")
-        if not isinstance(slot, int) or not (0 <= slot < len(wires)):
+        if not is_exact_int(slot) or not (0 <= slot < len(wires)):
             raise VerificationError(
                 f"{name}: output {output_index} references invalid slot {slot!r}"
             )
-        if sign not in (-1, 1):
+        if not is_exact_int(sign) or sign not in (-1, 1):
             raise VerificationError(
                 f"{name}: output {output_index} has a non-unit sign {sign!r}"
             )
@@ -302,77 +422,203 @@ def resolve_source_path(cert: dict) -> Path:
 def verify(cert_path: Path) -> None:
     if not cert_path.is_file():
         raise VerificationError(f"certificate not found: {cert_path}")
-    cert = json.loads(cert_path.read_text(encoding="utf-8"))
+    cert_bytes = cert_path.read_bytes()
+    cert = require_exact_keys(
+        json.loads(cert_bytes.decode("utf-8")), TOP_LEVEL_KEYS, "certificate"
+    )
 
-    # (1) Pinned source bytes and their declared hash.
+    # (1) Certificate schema and the fixed model being certified.
+    if cert["format"] != "exact-additive-slp-certificate-v1":
+        raise VerificationError(f"unsupported format {cert['format']!r}")
+    if cert["coefficient_domain"] != "integers":
+        raise VerificationError("coefficient domain is not integers")
+    if cert["dimensions"] != [3, 3, 3]:
+        raise VerificationError(
+            f"dimensions are {cert['dimensions']!r}, expected [3, 3, 3]"
+        )
+    if not is_exact_int(cert["rank"]) or cert["rank"] != 23:
+        raise VerificationError(f"rank is {cert['rank']!r}, expected 23")
+    expected_gate_model = (
+        "each gate is left_sign*x[left] + right_sign*x[right], "
+        "signs in {-1,+1}"
+    )
+    if cert["gate_model"] != expected_gate_model:
+        raise VerificationError(f"unexpected gate model {cert['gate_model']!r}")
+
+    # (2) Pinned source bytes and their declared hash.
+    source_metadata = require_exact_keys(
+        cert["source"],
+        {
+            "declared_reduced_additions",
+            "path",
+            "replayed_side_costs",
+            "sha256",
+        },
+        "source metadata",
+    )
+    if not isinstance(source_metadata["path"], str):
+        raise VerificationError("source path is not a string")
+    if not isinstance(source_metadata["sha256"], str):
+        raise VerificationError("source SHA-256 is not a string")
     source_path = resolve_source_path(cert)
     if not source_path.is_file():
         raise VerificationError(f"pinned source not found: {source_path}")
     source_bytes = source_path.read_bytes()
     source_hash = hashlib.sha256(source_bytes).hexdigest()
-    declared_source = cert.get("source")
-    if isinstance(declared_source, dict):
-        declared_hash = declared_source.get("sha256")
-        if declared_hash != source_hash:
-            raise VerificationError(
-                "source SHA-256 mismatch: "
-                f"file {source_hash} != certificate {declared_hash}"
-            )
+    declared_hash = source_metadata["sha256"]
+    if declared_hash != source_hash:
+        raise VerificationError(
+            "source SHA-256 mismatch: "
+            f"file {source_hash} != certificate {declared_hash}"
+        )
     print(f"source sha256 verified = {source_hash}")
 
     source = json.loads(source_bytes.decode("utf-8"))
+    if not isinstance(source, dict):
+        raise VerificationError("source file is not a JSON object")
 
-    # (2) Independently decode the ternary tensor from the source.
-    decoded = decode_source_tensor(source)
+    # (3) Independently decode the tensor and recover its stored SLP costs.
+    decoded, source_w_raw, source_costs = decode_source_tensor(source)
     print(
         "source decoded: alpha_U 23x9, beta_V 23x9, gamma_task 9x23 (ternary)"
     )
+    if source_costs != (14, 15, 29):
+        raise VerificationError(
+            f"replayed source costs {source_costs}, expected (14, 15, 29)"
+        )
+    declared_source_costs = require_exact_keys(
+        source_metadata["replayed_side_costs"], {"U", "V", "W"}, "source costs"
+    )
+    if declared_source_costs != {"U": 14, "V": 15, "W": 29}:
+        raise VerificationError(
+            f"declared source costs are {declared_source_costs!r}, "
+            "expected {'U': 14, 'V': 15, 'W': 29}"
+        )
+    if (
+        not is_exact_int(source_metadata["declared_reduced_additions"])
+        or source_metadata["declared_reduced_additions"] != 58
+        or sum(source_costs) != 58
+    ):
+        raise VerificationError(
+            "source addition total is not the declared and replayed value 58"
+        )
+    print(
+        f"source gate counts = {source_costs[0]} + {source_costs[1]} + "
+        f"{source_costs[2]} = {sum(source_costs)}"
+    )
 
-    # (3) Tie the decoded arrays to the certificate's arrays and hashes.
-    cert_factors = cert.get("factor_coefficients", {})
-    cert_hashes = cert.get("factor_hashes", {})
-    for name in ("alpha_U_23x9", "beta_V_23x9", "gamma_task_9x23"):
+    # (4) Tie the decoded arrays to exact certificate arrays and hashes.
+    cert_factors = require_exact_keys(
+        cert["factor_coefficients"],
+        {"alpha_U_23x9", "beta_V_23x9", "gamma_task_9x23"},
+        "factor coefficients",
+    )
+    cert_hashes = require_exact_keys(
+        cert["factor_hashes"],
+        {"alpha_U_23x9", "beta_V_23x9", "gamma_task_9x23"},
+        "factor hashes",
+    )
+    factor_shapes = {
+        "alpha_U_23x9": (23, 9),
+        "beta_V_23x9": (23, 9),
+        "gamma_task_9x23": (9, 23),
+    }
+    for name, (rows, columns) in factor_shapes.items():
+        certificate_matrix = validate_integer_matrix(
+            cert_factors[name], rows, columns, name
+        )
         assert_arrays_equal(
             decoded[name],
-            cert_factors.get(name, []),
+            certificate_matrix,
             f"{name} (decoded source vs certificate array)",
         )
         computed_hash = compact_hash(decoded[name])
-        if computed_hash != cert_hashes.get(name):
+        if computed_hash != cert_hashes[name]:
             raise VerificationError(
                 f"{name}: factor hash mismatch, decoded {computed_hash} != "
-                f"certificate {cert_hashes.get(name)}"
+                f"certificate {cert_hashes[name]}"
             )
     print("factor arrays and SHA-256 factor hashes match certificate")
 
-    # (4) Replay the three task circuits and confirm the coefficient arrays.
-    circuits = cert.get("circuits", {})
-    task_circuits = (
-        ("U_input_9_to_23", "alpha_U_23x9", 13),
-        ("V_input_9_to_23", "beta_V_23x9", 14),
-        ("W_output_task_23_to_9", "gamma_task_9x23", 28),
+    # (5) Replay all five circuits, including the transposition chain.
+    circuits = require_exact_keys(
+        cert["circuits"],
+        {
+            "U_input_9_to_23",
+            "V_input_9_to_23",
+            "W_factor_9_to_23_before_transposition",
+            "W_output_raw_23_to_9",
+            "W_output_task_23_to_9",
+        },
+        "circuits",
     )
-    gate_counts: list[int] = []
-    for circuit_name, factor_name, expected_gates in task_circuits:
-        if circuit_name not in circuits:
-            raise VerificationError(f"certificate lacks circuit {circuit_name}")
-        circuit = circuits[circuit_name]
-        replayed = replay_circuit(circuit, circuit_name)
-        assert_arrays_equal(
-            replayed,
-            decoded[factor_name],
-            f"{circuit_name} replay vs decoded {factor_name}",
-        )
-        actual_gates = len(circuit.get("gates", []))
-        if actual_gates != expected_gates:
-            raise VerificationError(
-                f"{circuit_name}: gate count {actual_gates} != "
-                f"expected {expected_gates}"
-            )
-        gate_counts.append(actual_gates)
-    print(f"task gate counts = {gate_counts}")
+    circuit_specs = {
+        "U_input_9_to_23": (9, 23, 13),
+        "V_input_9_to_23": (9, 23, 14),
+        "W_factor_9_to_23_before_transposition": (9, 23, 14),
+        "W_output_raw_23_to_9": (23, 9, 28),
+        "W_output_task_23_to_9": (23, 9, 28),
+    }
+    replayed_circuits = {
+        name: replay_circuit(circuits[name], name, *spec)
+        for name, spec in circuit_specs.items()
+    }
+    alpha = replayed_circuits["U_input_9_to_23"]
+    beta = replayed_circuits["V_input_9_to_23"]
+    w_factor = replayed_circuits["W_factor_9_to_23_before_transposition"]
+    w_raw = replayed_circuits["W_output_raw_23_to_9"]
+    gamma = replayed_circuits["W_output_task_23_to_9"]
 
-    # (5) Gate-count anatomy: 13 + 14 + 28 = 55.
+    assert_arrays_equal(alpha, decoded["alpha_U_23x9"], "U circuit vs source")
+    assert_arrays_equal(beta, decoded["beta_V_23x9"], "V circuit vs source")
+    assert_arrays_equal(w_raw, source_w_raw, "raw W circuit vs source")
+    assert_arrays_equal(gamma, decoded["gamma_task_9x23"], "task W vs source")
+    assert_arrays_equal(
+        [w_raw[index] for index in RAW_TO_TASK],
+        gamma,
+        "permuted raw W circuit vs task W circuit",
+    )
+    assert_arrays_equal(
+        w_factor,
+        [
+            [w_raw[raw_output][product] for raw_output in range(9)]
+            for product in range(23)
+        ],
+        "W factor circuit vs transpose of raw W circuit",
+    )
+    if (
+        circuits["W_output_raw_23_to_9"]["gates"]
+        != circuits["W_output_task_23_to_9"]["gates"]
+    ):
+        raise VerificationError("raw and task W circuits do not share 28 gates")
+
+    transposition = require_exact_keys(
+        cert["transposition"],
+        {
+            "formula",
+            "raw_output_replay_exact",
+            "raw_to_task_output_permutation",
+            "task_output_replay_exact",
+        },
+        "transposition metadata",
+    )
+    if transposition != {
+        "formula": "14 + 23 - 9 = 28",
+        "raw_output_replay_exact": True,
+        "raw_to_task_output_permutation": RAW_TO_TASK,
+        "task_output_replay_exact": True,
+    }:
+        raise VerificationError(
+            f"unexpected transposition metadata {transposition!r}"
+        )
+    print("all five circuits and W transposition/permutation relations verified")
+
+    # (6) Gate-count anatomy: 13 + 14 + 28 = 55.
+    gate_counts = [len(circuits[name]["gates"]) for name in (
+        "U_input_9_to_23",
+        "V_input_9_to_23",
+        "W_output_task_23_to_9",
+    )]
     total = sum(gate_counts)
     if gate_counts != [13, 14, 28]:
         raise VerificationError(
@@ -380,8 +626,13 @@ def verify(cert_path: Path) -> None:
         )
     if total != 55:
         raise VerificationError(f"total additions {total} != 55")
-    declared_total = cert.get("total_additions")
-    if declared_total is not None and declared_total != total:
+    declared_counts = require_exact_keys(
+        cert["new_gate_counts"], {"U_input", "V_input", "W_output"}, "gate counts"
+    )
+    if declared_counts != {"U_input": 13, "V_input": 14, "W_output": 28}:
+        raise VerificationError(f"unexpected declared gate counts {declared_counts}")
+    declared_total = cert["total_additions"]
+    if not is_exact_int(declared_total) or declared_total != total:
         raise VerificationError(
             f"certificate total_additions {declared_total} != computed {total}"
         )
@@ -390,12 +641,7 @@ def verify(cert_path: Path) -> None:
         f"{gate_counts[2]} = {total}"
     )
 
-    # (6) All 729 Brent identities over Z, from the replayed task circuits.
-    alpha = replay_circuit(circuits["U_input_9_to_23"], "U_input_9_to_23")
-    beta = replay_circuit(circuits["V_input_9_to_23"], "V_input_9_to_23")
-    gamma = replay_circuit(
-        circuits["W_output_task_23_to_9"], "W_output_task_23_to_9"
-    )
+    # (7) All 729 Brent identities over Z, from the replayed task circuits.
     unit_count, zero_count = check_brent_identities(alpha, beta, gamma)
     total_identities = unit_count + zero_count
     if total_identities != 729:
@@ -410,10 +656,18 @@ def verify(cert_path: Path) -> None:
         raise VerificationError(
             f"zero identities = {zero_count}, expected 702"
         )
+    if cert["Brent_failure_count"] != 0:
+        raise VerificationError(
+            f"certificate declares {cert['Brent_failure_count']!r} failures"
+        )
+    if cert["all_729_Brent_identities"] is not True:
+        raise VerificationError("certificate does not declare all 729 identities")
     print(f"Brent identities checked = {total_identities}")
     print(f"unit identities = {unit_count}")
     print(f"zero identities = {zero_count}")
     print("Brent failures = 0")
+    print(f"certificate sha256 = {hashlib.sha256(cert_bytes).hexdigest()}")
+    print(f"verifier sha256 = {hashlib.sha256(Path(__file__).read_bytes()).hexdigest()}")
 
 
 def main(argv: list[str]) -> int:
