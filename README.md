@@ -86,3 +86,9 @@ identities hold over \(\mathbb Z\), each bilinear product keeps the order
 \(L_s(A)R_s(B)\), and the remaining operations use only addition and
 additive inverse, the algorithm is valid over every associative ring,
 including noncommutative rings.
+
+## License
+
+The original contents of this repository are released under the MIT License;
+see `LICENSE`. The vendored Perminov source tensor remains covered by its
+original MIT notice in `THIRD_PARTY_LICENSES/Perminov-MIT.txt`.
